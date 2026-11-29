@@ -2,6 +2,23 @@
 
 VSlices is split by responsibility rather than by a Domain/Application/Infrastructure layering.
 
+## Two directions of domain modeling
+
+A domain is understood from the outside in, but developed and deepened from the inside out.
+
+| Activity | Direction |
+| --- | --- |
+| Understanding the domain | People and their responsibilities → what they do and why → Features → Spaces required by those Features. |
+| Developing and deepening the domain | Spaces, Points and their admissibility → transformations and required capabilities → Features → composition of behavior that serves the original purpose. |
+
+The first direction determines **why the model is needed**. The second determines **how its meaning and behavior are established**. A Space should not be introduced merely because it can be modeled; its relevance is discovered through the work and purpose it supports.
+
+These directions complement each other: examining Spaces may expose an ambiguity in a Feature, and realizing a Feature may reveal missing or incorrect semantics. Return to the original purpose when that happens.
+
+This is a modeling orientation, not a mandatory waterfall, architectural dependency rule or requirement to finish all Spaces before implementing any Feature. Grounding remains responsible for realizing the capabilities required by Work.
+
+**Provenance:** observation formulated by Hernán on 2026-11-29 while studying SERVIU SP2-72 and distinguishing domain understanding from its semantic determination. The table and iterative qualification are Limen's synthesis.
+
 ## VSlices
 
 Core language and reusable mechanisms shared by the rest of the Framework.
