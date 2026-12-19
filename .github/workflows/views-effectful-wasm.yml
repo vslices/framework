@@ -1,0 +1,41 @@
+name: Views WASM probes
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/views-effectful-state]
+    paths: ['experiments/views-effectful-state/wasm/**', '.github/workflows/views-effectful-wasm.yml']
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: [false, true]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet workload install wasm-tools
+      - run: dotnet publish experiments/views-effectful-state/wasm/Probe.csproj -c Release -p:WasmEnableThreads=${{ matrix.threads }}
+      - run: |
+          bundle=$(find experiments/views-effectful-state/wasm/bin -type d -name AppBundle | head -1)
+          test -n "$bundle"
+          cp experiments/views-effectful-state/wasm/index.html "$bundle/"
+          echo "BUNDLE=$bundle" >> "$GITHUB_ENV"
+      - run: npm install playwright && npx playwright install --with-deps chromium
+      - run: |
+          cat > /tmp/serve.py <<'PY'
+          import http.server, os
+          os.chdir(os.environ['BUNDLE'])
+          class Handler(http.server.SimpleHTTPRequestHandler):
+              def end_headers(self):
+                  self.send_header('Cross-Origin-Opener-Policy','same-origin')
+                  self.send_header('Cross-Origin-Embedder-Policy','require-corp')
+                  super().end_headers()
+          http.server.ThreadingHTTPServer(('127.0.0.1',8765),Handler).serve_forever()
+          PY
+          python /tmp/serve.py &
+          cp experiments/views-effectful-state/wasm/run.mjs ./run-wasm.mjs
+          node run-wasm.mjs
