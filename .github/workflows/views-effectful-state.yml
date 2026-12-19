@@ -1,0 +1,15 @@
+name: Views effectful state probe
+on:
+  push:
+    branches: [experiment/views-effectful-state]
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet run --project experiments/views-effectful-state -c Release
