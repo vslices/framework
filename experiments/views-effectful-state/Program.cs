@@ -222,6 +222,31 @@ static PageCondition Interpret(PageModel page, bool requirePhoto)
     return page.Photo == ChildCondition.Failed ? PageCondition.Degraded : PageCondition.Ready;
 }
 
+// Execute a runtime-dependent Eff through its IO projection.
+int runtimeCalls = 0;
+var runtimeGate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+var runtime = new ProbeRuntime(7);
+var feature = Eff<ProbeRuntime, int>.LiftIO(rt => IO.liftAsync<int>(async e =>
+{
+    Interlocked.Increment(ref runtimeCalls);
+    return rt.Offset + await runtimeGate.Task.WaitAsync(e.Token);
+}));
+var projected = feature.RunIO(runtime);
+Check(runtimeCalls == 0, "R01 Eff projection deferred");
+var runtimeHandle = await projected.Fork().RunAsync();
+var runtimeResult = runtimeHandle.Await.RunAsync().AsTask();
+Check(!runtimeResult.IsCompleted, "R02 Eff pending independently");
+runtimeGate.SetResult(35);
+Check(await runtimeResult.WaitAsync(TimeSpan.FromSeconds(5)) == 42, "R03 Eff runtime supplied");
+Check(await runtimeHandle.Await.RunAsync() == 42 && runtimeCalls == 1, "R04 Eff result replay");
+var failingFeature = Eff<ProbeRuntime, int>.LiftIO(IO.liftAsync<int>(async _ =>
+{
+    await Task.Yield();
+    throw new InvalidOperationException("runtime failure");
+}));
+var failed = await failingFeature.RunAsync(runtime);
+Check(failed.IsFail, "R05 Eff failure represented as Fin");
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
@@ -246,3 +271,5 @@ record RequestState(int Request, int? Result);
 enum ChildCondition { Pending, Available, Failed }
 enum PageCondition { Loading, Ready, Degraded, Unavailable }
 record PageModel(ChildCondition Profile, ChildCondition Trajectory, ChildCondition Photo);
+
+record ProbeRuntime(int Offset);
