@@ -86,6 +86,50 @@ catch (OperationCanceledException)
     Console.WriteLine("F04 cancellation observable");
 }
 
+// Explicit environment cancellation and Eff integration.
+using (var parent = new CancellationTokenSource())
+using (var env = EnvIO.New(token: parent.Token))
+{
+    var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var child = IO.liftAsync<int>(async e =>
+    {
+        started.TrySetResult(true);
+        await Task.Delay(Timeout.InfiniteTimeSpan, e.Token);
+        return 1;
+    });
+    var active = await child.Fork().RunAsync(env);
+    await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    parent.Cancel();
+    try
+    {
+        await active.Await.RunAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        throw new Exception("Expected parent cancellation");
+    }
+    catch (OperationCanceledException)
+    {
+        Console.WriteLine("F05 parent cancellation propagated");
+    }
+}
+int effCalls = 0;
+var effIO = IO.liftAsync<int>(async _ =>
+{
+    Interlocked.Increment(ref effCalls);
+    await Task.Yield();
+    return 91;
+});
+var eff = Eff<int>.LiftIO(effIO);
+Check(effCalls == 0, "F06 Eff deferred");
+var effHandle = await effIO.Fork().RunAsync();
+Check(await effHandle.Await.RunAsync() == 91 && effCalls == 1, "F07 IO control");
+// Request identity belongs to state, not the execution mechanism.
+var request1 = new RequestState(1, null);
+var request2 = new RequestState(2, null);
+Check(ReferenceEquals(request2, Incorporate(request2, 1, 10)), "S01 stale completion ignored");
+var accepted = Incorporate(request2, 2, 20);
+Check(accepted.Result == 20 && request2.Result is null && request1.Result is null, "S02 current completion incorporated immutably");
+static RequestState Incorporate(RequestState state, int request, int result) =>
+    state.Request == request ? state with { Result = result } : state;
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
@@ -104,3 +148,5 @@ record State(int Count, Slot Value, object Sibling);
 abstract record Message;
 record Tick : Message;
 record Observe(int? Result) : Message;
+
+record RequestState(int Request, int? Result);
