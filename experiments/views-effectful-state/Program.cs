@@ -481,6 +481,62 @@ foreach (var outcome in new[] { "success", "failure", "cancel" })
     Check(ReferenceEquals(next, ObserveExecution(next, 1)), "N stable observation " + outcome);
 }
 
+// Responsiveness matrix: real single-thread message queue, independent gate/watchdog.
+foreach (var mode in new[] { "Run", "RunAsync", "RunEnv", "RunAsyncEnv", "PostRun", "PostAsync", "WorkerRun", "WorkerAsync", "Fork" })
+foreach (var workload in new[] { "immediate", "async", "cpu", "mixed" })
+{
+    using var ui = new ProbeSyncContext();
+    using var env = EnvIO.New(syncContext: ui);
+    var entered = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var finished = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var heartbeat = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var resource = new ProbeResource();
+    var io = IO.liftAsync<int>(async e =>
+    {
+        e.Resources.Acquire(resource);
+        entered.TrySetResult(Environment.CurrentManagedThreadId);
+        if (workload == "async" || workload == "mixed")
+            await gate.Task.WaitAsync(e.Token).ConfigureAwait(false);
+        if (workload == "cpu" || workload == "mixed")
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 150) Thread.SpinWait(100);
+        }
+        return 42;
+    });
+    async Task Execute()
+    {
+        try
+        {
+            int value = mode switch
+            {
+                "Run" => io.Run(),
+                "RunAsync" => await io.RunAsync(),
+                "RunEnv" or "WorkerRun" => io.Run(env),
+                "RunAsyncEnv" or "WorkerAsync" => await io.RunAsync(env),
+                "PostRun" => io.Post().Run(env),
+                "PostAsync" => await io.Post().RunAsync(env),
+                _ => await (await io.Fork().RunAsync(env)).Await.RunAsync()
+            };
+            finished.TrySetResult(value);
+        }
+        catch (Exception ex) { finished.TrySetException(ex); }
+    }
+    // PostRun from UI can deadlock by posting to itself. Run it on a worker,
+    // and separately test self-post in an isolated process in future.
+    if (mode.StartsWith("Worker") || mode == "PostRun") _ = Task.Run(Execute);
+    else ui.Post(async _ => await Execute(), null);
+    var thread = await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    var timer = System.Diagnostics.Stopwatch.StartNew();
+    ui.Post(_ => heartbeat.TrySetResult(true), null);
+    var responsive = await Task.WhenAny(heartbeat.Task, Task.Delay(50)) == heartbeat.Task;
+    gate.TrySetResult(true);
+    Check(await finished.Task.WaitAsync(TimeSpan.FromSeconds(5)) == 42, "AR result " + mode + " " + workload);
+    await heartbeat.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Console.WriteLine($"AR {mode} {workload} responsive50={responsive} workOnUI={thread == ui.ThreadId} elapsed_ms={timer.Elapsed.TotalMilliseconds:F2}");
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
