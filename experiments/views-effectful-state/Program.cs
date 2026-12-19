@@ -415,6 +415,42 @@ static Observation ObserveExecution(Observation state, int id)
     return state with { Value = state.Execution.GetAwaiter().GetResult(), Status = "Available" };
 }
 
+// Concurrent workload with process-wide allocation and GC counters.
+foreach (var workload in new[] { "immediate", "async", "cpu" })
+foreach (var count in new[] { 1, 10, 100, 1000 })
+foreach (var mode in new[] { "Task", "ValueTask", "IO", "Eff", "Fork" })
+{
+    async ValueTask<int> Work()
+    {
+        if (workload == "async") await Task.Delay(1);
+        if (workload == "cpu") { int sum = 0; for (int i = 0; i < 10000; i++) sum = unchecked(sum + i); return sum == 49995000 ? 1 : 0; }
+        return 1;
+    }
+    async Task<int> Run()
+    {
+        var io = IO.liftAsync<int>(async _ => await Work());
+        return mode switch
+        {
+            "Task" => await Work().AsTask(),
+            "ValueTask" => await Work(),
+            "IO" => await io.RunAsync(),
+            "Eff" => await Eff<ProbeRuntime,int>.LiftIO(io).RunIO(new ProbeRuntime(0)).RunAsync(),
+            _ => await (await io.Fork().RunAsync()).Await.RunAsync()
+        };
+    }
+    await Run();
+    var allocation = GC.GetTotalAllocatedBytes(true);
+    var gc = Enumerable.Range(0,3).Select(GC.CollectionCount).ToArray();
+    var timer = System.Diagnostics.Stopwatch.StartNew();
+    // Bound in-flight operations to avoid exhausting runner threads.
+    int total = 0;
+    for (int offset = 0; offset < count; offset += 32)
+        total += (await Task.WhenAll(Enumerable.Range(0, Math.Min(32,count-offset)).Select(_ => Run()))).Sum();
+    timer.Stop();
+    if (total != count) throw new Exception("Concurrent benchmark mismatch");
+    Console.WriteLine($"LOAD {workload} {mode} n={count} ms={timer.Elapsed.TotalMilliseconds:F4} allocated={GC.GetTotalAllocatedBytes(true)-allocation} gc={string.Join(",",Enumerable.Range(0,3).Select(i=>GC.CollectionCount(i)-gc[i]))} threads={System.Diagnostics.Process.GetCurrentProcess().Threads.Count}");
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
