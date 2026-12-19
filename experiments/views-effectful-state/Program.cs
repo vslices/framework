@@ -130,6 +130,41 @@ Check(accepted.Result == 20 && request2.Result is null && request1.Result is nul
 static RequestState Incorporate(RequestState state, int request, int result) =>
     state.Request == request ? state with { Result = result } : state;
 
+// Two real overlapping computations, completion notifications, and batch incorporation.
+var notifications = System.Threading.Channels.Channel.CreateUnbounded<(int Id, int Value)>();
+var firstGate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+var secondGate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+async Task Notify(int id, Task<int> gate)
+{
+    var computation = IO.liftAsync<int>(async _ => await gate);
+    var execution = await computation.Fork().RunAsync();
+    var value = await execution.Await.RunAsync();
+    await notifications.Writer.WriteAsync((id, value));
+}
+var firstRun = Notify(1, firstGate.Task);
+var secondRun = Notify(2, secondGate.Task);
+var latest = new RequestState(2, null);
+secondGate.SetResult(200);
+using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+{
+    var newer = await notifications.Reader.ReadAsync(deadline.Token);
+    Check(newer.Id == 2 && !firstRun.IsCompleted, "S03 newer completes independently");
+    latest = Incorporate(latest, newer.Id, newer.Value);
+    firstGate.SetResult(100);
+    var older = await notifications.Reader.ReadAsync(deadline.Token);
+    Check(older.Id == 1 && ReferenceEquals(latest, Incorporate(latest, older.Id, older.Value)), "S04 actual stale completion ignored");
+    await Task.WhenAll(firstRun, secondRun).WaitAsync(deadline.Token);
+    Check(latest.Result == 200, "S05 latest result preserved");
+    // Queue two completed notifications before one processing pass.
+    await Notify(3, Task.FromResult(300));
+    await Notify(4, Task.FromResult(400));
+    var batch = new List<(int Id, int Value)>();
+    while (notifications.Reader.TryRead(out var item)) batch.Add(item);
+    var beforeBatch = new RequestState(4, null);
+    var afterBatch = batch.Aggregate(beforeBatch, (s, item) => Incorporate(s, item.Id, item.Value));
+    Check(batch.Count == 2 && afterBatch.Result == 400 && beforeBatch.Result is null, "S06 batched notifications");
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
