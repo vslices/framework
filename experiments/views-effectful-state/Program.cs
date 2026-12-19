@@ -545,6 +545,67 @@ foreach (var workload in new[] { "immediate", "async", "cpu", "mixed" })
     ui.Dispose();
 }
 
+// Matched interpreter benchmark, worker context (no UI capture).
+await Task.Run(async () =>
+{
+    foreach (var workload in new[] { "sync", "yield" })
+    foreach (var mode in new[] { "Run", "RunAsync" })
+    {
+        var io = workload == "sync" ? IO.lift(() => 42) : IO.liftAsync<int>(async _ => { await Task.Yield(); return 42; });
+        var times = new List<double>();
+        var allocations = new List<long>();
+        for (int rep = -1; rep < 5; rep++)
+        {
+            var before = GC.GetTotalAllocatedBytes(true);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            int sum = 0;
+            for (int i = 0; i < 1000; i++)
+                sum += mode == "Run" ? io.Run() : await io.RunAsync();
+            sw.Stop();
+            Check(sum == 42000, "RB result");
+            if (rep >= 0) { times.Add(sw.Elapsed.TotalMilliseconds); allocations.Add(GC.GetTotalAllocatedBytes(true)-before); }
+        }
+        times.Sort(); allocations.Sort();
+        Console.WriteLine($"RB {workload} {mode} median_ms={times[2]:F4} median_bytes={allocations[2]}");
+    }
+});
+// Sustained heartbeat while direct asynchronous work or offloaded CPU runs.
+foreach (var mode in new[] { "async", "worker-cpu", "ui-cpu" })
+{
+    using var ui = new ProbeSyncContext();
+    using var env = EnvIO.New(syncContext: ui);
+    var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var io = IO.liftAsync<int>(async e =>
+    {
+        started.TrySetResult(true);
+        if (mode == "async") await Task.Delay(600,e.Token);
+        else { var clock = System.Diagnostics.Stopwatch.StartNew(); while(clock.ElapsedMilliseconds < 600) Thread.SpinWait(100); }
+        return 42;
+    });
+    ui.Post(async _ =>
+    {
+        try { done.TrySetResult(mode == "worker-cpu" ? await Task.Run(async () => await io.RunAsync(env)) : await io.RunAsync(env)); }
+        catch(Exception ex) { done.TrySetException(ex); }
+    },null);
+    await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    int sent = 0, timely = 0;
+    var beats = new List<Task<double>>();
+    while (!done.Task.IsCompleted)
+    {
+        var beat = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        ui.Post(_ => beat.TrySetResult(clock.Elapsed.TotalMilliseconds),null);
+        beats.Add(beat.Task); sent++;
+        await Task.Delay(20);
+    }
+    Check(await done.Task == 42, "HB result");
+    var delays = await Task.WhenAll(beats).WaitAsync(TimeSpan.FromSeconds(5));
+    timely = delays.Count(x => x <= 50);
+    Console.WriteLine($"HB {mode} sent={sent} timely={timely} max_ms={delays.DefaultIfEmpty(0).Max():F2}");
+    Check(sent > 0 && (mode == "ui-cpu" ? timely < sent : timely >= sent * 0.9), "HB responsiveness " + mode);
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
