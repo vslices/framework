@@ -247,6 +247,29 @@ var failingFeature = Eff<ProbeRuntime, int>.LiftIO(IO.liftAsync<int>(async _ =>
 var failed = await failingFeature.RunAsync(runtime);
 Check(failed.IsFail, "R05 Eff failure represented as Fin");
 
+// Explicit dispatch to a synthetic single-thread UI context.
+using (var ui = new ProbeSyncContext())
+using (var uiEnv = EnvIO.New(syncContext: ui))
+{
+    var inspect = IO.liftAsync<int>(async e =>
+    {
+        await Task.Yield();
+        return ReferenceEquals(e.SyncContext, ui) ? 1 : 0;
+    });
+    Check(await inspect.RunAsync(uiEnv) == 1, "U01 explicit context visible");
+    var thread = IO.lift(() => Environment.CurrentManagedThreadId);
+    var dispatched = await thread.Post().RunAsync(uiEnv).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    Check(dispatched == ui.ThreadId, "U02 explicit Post reaches UI thread");
+    var gate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var pending = IO.liftAsync<int>(async e => await gate.Task.WaitAsync(e.Token));
+    var active = await pending.Fork().RunAsync(uiEnv);
+    var waiting = active.Await.RunAsync().AsTask();
+    var responsive = await thread.Post().RunAsync(uiEnv).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    Check(responsive == ui.ThreadId && !waiting.IsCompleted, "U03 UI responsive while fork pending");
+    gate.SetResult(42);
+    Check(await waiting.WaitAsync(TimeSpan.FromSeconds(5)) == 42, "U04 fork result available");
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
@@ -273,3 +296,29 @@ enum PageCondition { Loading, Ready, Degraded, Unavailable }
 record PageModel(ChildCondition Profile, ChildCondition Trajectory, ChildCondition Photo);
 
 record ProbeRuntime(int Offset);
+
+sealed class ProbeSyncContext : SynchronizationContext, IDisposable
+{
+    readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback Callback, object? State)> queue = new();
+    readonly Thread worker;
+    readonly TaskCompletionSource<int> ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public int ThreadId { get; }
+    public ProbeSyncContext()
+    {
+        worker = new Thread(() =>
+        {
+            SetSynchronizationContext(this);
+            ready.SetResult(Environment.CurrentManagedThreadId);
+            foreach (var item in queue.GetConsumingEnumerable()) item.Callback(item.State);
+        }) { IsBackground = true };
+        worker.Start();
+        ThreadId = ready.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+    }
+    public override void Post(SendOrPostCallback d, object? state) => queue.Add((d, state));
+    public void Dispose()
+    {
+        queue.CompleteAdding();
+        if (!worker.Join(TimeSpan.FromSeconds(5))) throw new TimeoutException("UI thread did not stop");
+        queue.Dispose();
+    }
+}
