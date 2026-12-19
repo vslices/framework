@@ -347,6 +347,37 @@ using (var environment = EnvIO.New(syncContext: dispatcher))
     Check(original.Profile == ChildCondition.Pending && original.Trajectory == ChildCondition.Pending, "I04 original immutable");
 }
 
+// Exploratory wall-clock benchmark, not a statistical performance guarantee.
+foreach (var count in new[] { 1, 10, 100, 1000 })
+foreach (var mode in new[] { "Task", "ValueTask", "IO", "Eff", "Fork" })
+{
+    async Task<int> Sample() { await Task.Yield(); return 1; }
+    async ValueTask<int> ValueSample() { await Task.Yield(); return 1; }
+    var computation = IO.liftAsync<int>(async _ => await Sample());
+    var effect = Eff<ProbeRuntime, int>.LiftIO(computation);
+    async Task<int> RunOne() => mode switch
+    {
+        "Task" => await Sample(),
+        "ValueTask" => await ValueSample(),
+        "IO" => await computation.RunAsync(),
+        "Eff" => await effect.RunIO(new ProbeRuntime(0)).RunAsync(),
+        _ => await (await computation.Fork().RunAsync()).Await.RunAsync()
+    };
+    await RunOne();
+    var samples = new List<double>();
+    for (var repetition = 0; repetition < 5; repetition++)
+    {
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        var sum = 0;
+        for (var i = 0; i < count; i++) sum += await RunOne();
+        timer.Stop();
+        if (sum != count) throw new Exception("Benchmark result mismatch");
+        samples.Add(timer.Elapsed.TotalMilliseconds);
+    }
+    samples.Sort();
+    Console.WriteLine($"BENCH {mode} n={count} median_ms={samples[2]:F4}");
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
