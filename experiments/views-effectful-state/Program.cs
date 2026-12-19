@@ -303,6 +303,50 @@ foreach (var outcome in new[] { "success", "failure", "cancel" })
     Check(parentResource.Disposals == 1, "D parent released: " + outcome);
 }
 
+// Integrated synthetic page: effects notify, the UI context incorporates immutable snapshots.
+using (var dispatcher = new ProbeSyncContext())
+using (var environment = EnvIO.New(syncContext: dispatcher))
+{
+    var gates = Enumerable.Range(0, 3).Select(_ => new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+    var messages = System.Threading.Channels.Channel.CreateUnbounded<(int Child, ChildCondition Condition)>();
+    var model = new PageModel(ChildCondition.Pending, ChildCondition.Pending, ChildCondition.Pending);
+    var original = model;
+    async Task ExecuteChild(int index)
+    {
+        var computation = Eff<ProbeRuntime, int>.LiftIO(rt => IO.liftAsync<int>(async e => rt.Offset + await gates[index].Task.WaitAsync(e.Token)));
+        var execution = await computation.RunIO(new ProbeRuntime(1)).Fork().RunAsync(environment);
+        try { await execution.Await.RunAsync(); await messages.Writer.WriteAsync((index, ChildCondition.Available)); }
+        catch (InvalidOperationException) { await messages.Writer.WriteAsync((index, ChildCondition.Failed)); }
+    }
+    var executions = Enumerable.Range(0, 3).Select(ExecuteChild).ToArray();
+    async Task ApplyNext()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var message = await messages.Reader.ReadAsync(deadline.Token);
+        model = await IO.lift(() =>
+        {
+            Check(Environment.CurrentManagedThreadId == dispatcher.ThreadId, "I update affinity");
+            return message.Child switch
+            {
+                0 => model with { Profile = message.Condition },
+                1 => model with { Trajectory = message.Condition },
+                _ => model with { Photo = message.Condition }
+            };
+        }).Post().RunAsync(environment);
+    }
+    gates[0].SetResult(10);
+    await ApplyNext();
+    Check(Interpret(model, false) == PageCondition.Loading, "I01 partial required result");
+    gates[1].SetResult(20);
+    await ApplyNext();
+    Check(Interpret(model, false) == PageCondition.Ready, "I02 ready while optional pending");
+    gates[2].SetException(new InvalidOperationException("photo failed"));
+    await ApplyNext();
+    Check(Interpret(model, false) == PageCondition.Degraded, "I03 optional failure incorporated");
+    await Task.WhenAll(executions).WaitAsync(TimeSpan.FromSeconds(5));
+    Check(original.Profile == ChildCondition.Pending && original.Trajectory == ChildCondition.Pending, "I04 original immutable");
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
