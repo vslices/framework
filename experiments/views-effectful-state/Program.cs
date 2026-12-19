@@ -378,6 +378,43 @@ foreach (var mode in new[] { "Task", "ValueTask", "IO", "Eff", "Fork" })
     Console.WriteLine($"BENCH {mode} n={count} median_ms={samples[2]:F4}");
 }
 
+// Observe a retained execution without transporting its result in a notification.
+var wakeups = System.Threading.Channels.Channel.CreateUnbounded<int>();
+var observationGate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+int observationCalls = 0;
+var observationIO = IO.liftAsync<int>(async e => { Interlocked.Increment(ref observationCalls); return await observationGate.Task.WaitAsync(e.Token); });
+var observationFork = await observationIO.Fork().RunAsync();
+var observationTask = observationFork.Await.RunAsync().AsTask();
+var observed = new Observation(1, observationTask, null, "Pending");
+var notifier = observationTask.ContinueWith(_ => wakeups.Writer.TryWrite(1), TaskScheduler.Default);
+Check(ReferenceEquals(observed, ObserveExecution(observed, 1)), "O01 pending observation nonblocking");
+observationGate.SetResult(42);
+using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+{
+    var wake = await wakeups.Reader.ReadAsync(deadline.Token);
+    Check(wake == 1, "O02 identity-only notification");
+    var completed = ObserveExecution(observed, wake);
+    Check(completed.Value == 42, "O03 observe retained result");
+    Check(ObserveExecution(completed, wake).Value == 42 && observationCalls == 1, "O04 no repeated execution");
+    var replacement = new Observation(2, Task.FromResult(99), null, "Pending");
+    Check(ReferenceEquals(replacement, ObserveExecution(replacement, wake)), "O05 stale wake ignored");
+    wakeups.Writer.TryWrite(2);
+    wakeups.Writer.TryWrite(2);
+    var batch = new HashSet<int>();
+    while (wakeups.Reader.TryRead(out var id)) batch.Add(id);
+    Check(batch.Count == 1 && batch.Aggregate(replacement, ObserveExecution).Value == 99, "O06 coalesced wakeups");
+    Check(ObserveExecution(new Observation(3, Task.FromException<int>(new Exception("probe")), null, "Pending"), 3).Status == "Failed", "O07 failure observed");
+    Check(ObserveExecution(new Observation(4, Task.FromCanceled<int>(new CancellationToken(true)), null, "Pending"), 4).Status == "Cancelled", "O08 cancellation observed");
+}
+await notifier;
+static Observation ObserveExecution(Observation state, int id)
+{
+    if (state.Id != id || state.Status != "Pending" || !state.Execution.IsCompleted) return state;
+    if (state.Execution.IsCanceled) return state with { Status = "Cancelled" };
+    if (state.Execution.IsFaulted) { _ = state.Execution.Exception; return state with { Status = "Failed" }; }
+    return state with { Value = state.Execution.GetAwaiter().GetResult(), Status = "Available" };
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
@@ -437,3 +474,5 @@ sealed class ProbeResource : IDisposable
     public TaskCompletionSource<bool> Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public void Dispose() { Interlocked.Increment(ref Disposals); Released.TrySetResult(true); }
 }
+
+record Observation(int Id, Task<int> Execution, int? Value, string Status);
