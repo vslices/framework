@@ -41,6 +41,51 @@ foreach (var mode in new[] { "Task", "IO", "Fork" })
     Check(initial.Value is Pending, "E06 prior snapshot unchanged");
     Console.WriteLine($"{mode}: PASS");
 }
+// Direct ForkIO.Await replay and failure probes.
+int forkCalls = 0;
+var forkEffect = IO.liftAsync<int>(async _ =>
+{
+    Interlocked.Increment(ref forkCalls);
+    await Task.Yield();
+    return 73;
+});
+var handle = await forkEffect.Fork().RunAsync();
+Check(await handle.Await.RunAsync() == 73, "F01 first await");
+Check(await handle.Await.RunAsync() == 73 && forkCalls == 1, "F02 repeated direct await");
+var failure = IO.liftAsync<int>(async _ =>
+{
+    await Task.Yield();
+    throw new InvalidOperationException("probe failure");
+});
+try
+{
+    await failure.RunAsync();
+    throw new Exception("Expected failure was not observed");
+}
+catch (InvalidOperationException ex) when (ex.Message == "probe failure")
+{
+    Console.WriteLine("F03 failure observable");
+}
+var cancelGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+var cancellable = IO.liftAsync<int>(async env =>
+{
+    cancelGate.TrySetResult(true);
+    await Task.Delay(Timeout.InfiniteTimeSpan, env.Token);
+    return 0;
+});
+var cancellation = await cancellable.Fork().RunAsync();
+await cancelGate.Task.WaitAsync(TimeSpan.FromSeconds(5));
+await cancellation.Cancel.RunAsync();
+try
+{
+    await cancellation.Await.RunAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    throw new Exception("Expected cancellation was not observed");
+}
+catch (OperationCanceledException)
+{
+    Console.WriteLine("F04 cancellation observable");
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
