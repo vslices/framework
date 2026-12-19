@@ -270,6 +270,39 @@ using (var uiEnv = EnvIO.New(syncContext: ui))
     Check(await waiting.WaitAsync(TimeSpan.FromSeconds(5)) == 42, "U04 fork result available");
 }
 
+// Track resources in the actual fork environment.
+foreach (var outcome in new[] { "success", "failure", "cancel" })
+{
+    var resource = new ProbeResource();
+    var parentResource = new ProbeResource();
+    using (var resourceEnv = EnvIO.New())
+    {
+        resourceEnv.Resources.Acquire(parentResource);
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var work = IO.liftAsync<int>(async e =>
+        {
+            e.Resources.Acquire(resource);
+            entered.SetResult(true);
+            if (outcome == "cancel") await Task.Delay(Timeout.InfiniteTimeSpan, e.Token);
+            if (outcome == "failure") throw new InvalidOperationException("resource probe");
+            return 42;
+        });
+        var execution = await work.Fork().RunAsync(resourceEnv);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (outcome == "cancel") await execution.Cancel.RunAsync();
+        try
+        {
+            var value = await execution.Await.RunAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Check(outcome == "success" && value == 42, "D outcome success");
+        }
+        catch (InvalidOperationException ex) when (outcome == "failure" && ex.Message == "resource probe") { }
+        catch (OperationCanceledException) when (outcome == "cancel") { }
+        await resource.Released.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Check(resource.Disposals == 1 && parentResource.Disposals == 0, "D child released, parent retained: " + outcome);
+    }
+    Check(parentResource.Disposals == 1, "D parent released: " + outcome);
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
@@ -321,4 +354,11 @@ sealed class ProbeSyncContext : SynchronizationContext, IDisposable
         if (!worker.Join(TimeSpan.FromSeconds(5))) throw new TimeoutException("UI thread did not stop");
         queue.Dispose();
     }
+}
+
+sealed class ProbeResource : IDisposable
+{
+    public int Disposals;
+    public TaskCompletionSource<bool> Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public void Dispose() { Interlocked.Increment(ref Disposals); Released.TrySetResult(true); }
 }
