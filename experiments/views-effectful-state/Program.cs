@@ -400,7 +400,7 @@ using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
     Check(ReferenceEquals(replacement, ObserveExecution(replacement, wake)), "O05 stale wake ignored");
     wakeups.Writer.TryWrite(2);
     wakeups.Writer.TryWrite(2);
-    var batch = new HashSet<int>();
+    var batch = new System.Collections.Generic.HashSet<int>();
     while (wakeups.Reader.TryRead(out var id)) batch.Add(id);
     Check(batch.Count == 1 && batch.Aggregate(replacement, ObserveExecution).Value == 99, "O06 coalesced wakeups");
     Check(ObserveExecution(new Observation(3, Task.FromException<int>(new Exception("probe")), null, "Pending"), 3).Status == "Failed", "O07 failure observed");
