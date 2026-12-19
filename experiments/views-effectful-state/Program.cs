@@ -203,6 +203,25 @@ static async Task ExpectCancelled(Task<int> task)
     catch (OperationCanceledException) { }
 }
 
+// Semantic propagation is independent of execution scopes.
+var page = new PageModel(ChildCondition.Pending, ChildCondition.Pending, ChildCondition.Pending);
+Check(Interpret(page, false) == PageCondition.Loading, "H04 required children pending");
+page = page with { Profile = ChildCondition.Available, Trajectory = ChildCondition.Available };
+Check(Interpret(page, false) == PageCondition.Ready, "H05 optional pending does not block");
+var degraded = page with { Photo = ChildCondition.Failed };
+Check(Interpret(degraded, false) == PageCondition.Degraded, "H06 optional failure degrades");
+Check(Interpret(degraded, true) == PageCondition.Unavailable, "H07 alternate policy requires photo");
+Check(Interpret(degraded with { Profile = ChildCondition.Failed }, false) == PageCondition.Unavailable, "H08 required failure");
+Check(Interpret(degraded with { Photo = ChildCondition.Available }, false) == PageCondition.Ready, "H09 optional recovery");
+Check(page.Photo == ChildCondition.Pending && degraded.Photo == ChildCondition.Failed, "H10 prior snapshots unchanged");
+static PageCondition Interpret(PageModel page, bool requirePhoto)
+{
+    var required = requirePhoto ? new[] { page.Profile, page.Trajectory, page.Photo } : new[] { page.Profile, page.Trajectory };
+    if (required.Contains(ChildCondition.Failed)) return PageCondition.Unavailable;
+    if (required.Contains(ChildCondition.Pending)) return PageCondition.Loading;
+    return page.Photo == ChildCondition.Failed ? PageCondition.Degraded : PageCondition.Ready;
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
@@ -223,3 +242,7 @@ record Tick : Message;
 record Observe(int? Result) : Message;
 
 record RequestState(int Request, int? Result);
+
+enum ChildCondition { Pending, Available, Failed }
+enum PageCondition { Loading, Ready, Degraded, Unavailable }
+record PageModel(ChildCondition Profile, ChildCondition Trajectory, ChildCondition Photo);
