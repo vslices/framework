@@ -165,6 +165,44 @@ using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
     Check(batch.Count == 2 && afterBatch.Result == 400 && beforeBatch.Result is null, "S06 batched notifications");
 }
 
+// Independent child scopes linked to one parent.
+using (var parentScope = new CancellationTokenSource())
+using (var profileScope = CancellationTokenSource.CreateLinkedTokenSource(parentScope.Token))
+using (var trajectoryScope = CancellationTokenSource.CreateLinkedTokenSource(parentScope.Token))
+using (var photoScope = CancellationTokenSource.CreateLinkedTokenSource(parentScope.Token))
+using (var profileEnv = EnvIO.New(token: profileScope.Token))
+using (var trajectoryEnv = EnvIO.New(token: trajectoryScope.Token))
+using (var photoEnv = EnvIO.New(token: photoScope.Token))
+{
+    var profileGate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var trajectoryGate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var photoGate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    IO<int> Child(Task<int> gate) => IO.liftAsync<int>(async e => await gate.WaitAsync(e.Token));
+    var profile = await Child(profileGate.Task).Fork().RunAsync(profileEnv);
+    var trajectory = await Child(trajectoryGate.Task).Fork().RunAsync(trajectoryEnv);
+    var photo = await Child(photoGate.Task).Fork().RunAsync(photoEnv);
+    var p = profile.Await.RunAsync().AsTask();
+    var t = trajectory.Await.RunAsync().AsTask();
+    var ph = photo.Await.RunAsync().AsTask();
+    photoScope.Cancel();
+    await ExpectCancelled(ph);
+    Check(!p.IsCompleted && !t.IsCompleted, "H01 sibling cancellation isolated");
+    profileGate.SetResult(11);
+    Check(await p.WaitAsync(TimeSpan.FromSeconds(5)) == 11, "H02 sibling remains functional");
+    parentScope.Cancel();
+    await ExpectCancelled(t);
+    Check(true, "H03 parent cancellation reaches remaining child");
+}
+static async Task ExpectCancelled(Task<int> task)
+{
+    try
+    {
+        await task.WaitAsync(TimeSpan.FromSeconds(5));
+        throw new Exception("Expected cancellation");
+    }
+    catch (OperationCanceledException) { }
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
