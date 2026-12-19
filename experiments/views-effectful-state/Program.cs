@@ -10,7 +10,7 @@ foreach (var mode in new[] { "Task", "IO", "Fork" })
         Interlocked.Increment(ref calls);
         return await gate.Task;
     }
-    var io = IO<int>.LiftAsync(async () => await Feature());
+    var io = IO.liftAsync<int>(async _ => await Feature());
     var initial = new State(0, new Pending(io), new object());
     Check(calls == 0, "E01 deferred");
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
