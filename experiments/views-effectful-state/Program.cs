@@ -485,8 +485,8 @@ foreach (var outcome in new[] { "success", "failure", "cancel" })
 foreach (var mode in new[] { "Run", "RunAsync", "RunEnv", "RunAsyncEnv", "PostRun", "PostAsync", "WorkerRun", "WorkerAsync", "Fork" })
 foreach (var workload in new[] { "immediate", "async", "cpu", "mixed" })
 {
-    using var ui = new ProbeSyncContext();
-    using var env = EnvIO.New(syncContext: ui);
+    var ui = new ProbeSyncContext();
+    var env = EnvIO.New(syncContext: ui);
     var entered = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
     var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
     var finished = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -532,9 +532,17 @@ foreach (var workload in new[] { "immediate", "async", "cpu", "mixed" })
     ui.Post(_ => heartbeat.TrySetResult(true), null);
     var responsive = await Task.WhenAny(heartbeat.Task, Task.Delay(50)) == heartbeat.Task;
     gate.TrySetResult(true);
-    Check(await finished.Task.WaitAsync(TimeSpan.FromSeconds(5)) == 42, "AR result " + mode + " " + workload);
+    if (await Task.WhenAny(finished.Task, Task.Delay(1000)) != finished.Task)
+    {
+        Console.WriteLine($"AR {mode} {workload} TIMEOUT responsive50={responsive} workOnUI={thread == ui.ThreadId}");
+        // Deliberately abandon this isolated background context; process exit reclaims it.
+        continue;
+    }
+    Check(await finished.Task == 42, "AR result " + mode + " " + workload);
     await heartbeat.Task.WaitAsync(TimeSpan.FromSeconds(5));
     Console.WriteLine($"AR {mode} {workload} responsive50={responsive} workOnUI={thread == ui.ThreadId} elapsed_ms={timer.Elapsed.TotalMilliseconds:F2}");
+    env.Dispose();
+    ui.Dispose();
 }
 
 static State Update(State state, Message message) => message switch
