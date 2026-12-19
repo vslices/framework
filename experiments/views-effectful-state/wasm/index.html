@@ -1,0 +1,9 @@
+<!doctype html><meta charset="utf-8"><pre id="result">Running</pre><script type="module">
+try {
+const { dotnet } = await import('./_framework/dotnet.js');
+const runtime = await dotnet.create();
+const exports = await runtime.getAssemblyExports(runtime.getConfig().mainAssemblyName);
+document.querySelector('#result').textContent = await exports.Probe.Run();
+} catch(e) { document.querySelector('#result').textContent = 'BOOT ERROR: '+e; }
+document.body.dataset.done='true';
+</script>
