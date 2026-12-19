@@ -20,7 +20,8 @@ jobs:
       - run: dotnet workload install wasm-tools
       - run: dotnet publish experiments/views-effectful-state/wasm/Probe.csproj -c Release -p:WasmEnableThreads=${{ matrix.threads }}
       - run: |
-          bundle=$(find experiments/views-effectful-state/wasm/bin -type d -name AppBundle | head -1)
+          find experiments/views-effectful-state/wasm/bin -name dotnet.js
+          bundle=$(find experiments/views-effectful-state/wasm/bin -type f -name dotnet.js | head -1 | xargs -r dirname | xargs -r dirname)
           test -n "$bundle"
           cp experiments/views-effectful-state/wasm/index.html "$bundle/"
           echo "BUNDLE=$bundle" >> "$GITHUB_ENV"
