@@ -451,6 +451,36 @@ foreach (var mode in new[] { "Task", "ValueTask", "IO", "Eff", "Fork" })
     Console.WriteLine($"LOAD {workload} {mode} n={count} ms={timer.Elapsed.TotalMilliseconds:F4} allocated={GC.GetTotalAllocatedBytes(true)-allocation} gc={string.Join(",",Enumerable.Range(0,3).Select(i=>GC.CollectionCount(i)-gc[i]))} threads={System.Diagnostics.Process.GetCurrentProcess().Threads.Count}");
 }
 
+// Direct IO execution with owned environment and linked cancellation, no Fork.
+foreach (var outcome in new[] { "success", "failure", "cancel" })
+{
+    using var owner = new CancellationTokenSource();
+    using var child = CancellationTokenSource.CreateLinkedTokenSource(owner.Token);
+    var gate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var resource = new ProbeResource();
+    int calls = 0;
+    var io = IO.liftAsync<int>(async e =>
+    {
+        Interlocked.Increment(ref calls);
+        e.Resources.Acquire(resource);
+        return await gate.Task.WaitAsync(e.Token);
+    });
+    Check(calls == 0, "N deferred " + outcome);
+    var running = io.RunAsync(child.Token).AsTask();
+    var snapshot = new Observation(1, running, null, "Pending");
+    Check(ReferenceEquals(snapshot, ObserveExecution(snapshot, 1)), "N pending " + outcome);
+    if (outcome == "success") gate.SetResult(42);
+    else if (outcome == "failure") gate.SetException(new InvalidOperationException("direct failure"));
+    else owner.Cancel();
+    try { await running.WaitAsync(TimeSpan.FromSeconds(5)); }
+    catch (InvalidOperationException) when (outcome == "failure") {}
+    catch (OperationCanceledException) when (outcome == "cancel") {}
+    var next = ObserveExecution(snapshot, 1);
+    Check(next.Status == (outcome == "success" ? "Available" : outcome == "failure" ? "Failed" : "Cancelled"), "N terminal " + outcome);
+    Check(calls == 1 && resource.Disposals == 1, "N once and cleanup " + outcome);
+    Check(ReferenceEquals(next, ObserveExecution(next, 1)), "N stable observation " + outcome);
+}
+
 static State Update(State state, Message message) => message switch
 {
     Tick => state with { Count = state.Count + 1 },
